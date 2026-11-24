@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .models import SAMPLE_TEXT_LIMIT
 from .normalize import normalize_domain
 
 _ISO_TS = re.compile(
@@ -49,6 +50,17 @@ class DomainCount:
 
 
 @dataclass
+class DomainSample:
+    """First line in a shard that counted as a 5xx for the sampling domain."""
+
+    line_number: int
+    text: str
+    truncated: bool
+    original_length: int
+    status: int
+
+
+@dataclass
 class ReadResult:
     shard_id: str
     sha256: str
@@ -57,6 +69,21 @@ class ReadResult:
     line_count: int = 0
     malformed_lines: int = 0
     malformed_samples: list[str] = field(default_factory=list)
+    five_xx_sample: DomainSample | None = None
+
+
+def _capture_sample(text: str, line_number: int, status: int) -> DomainSample:
+    """Retain the original line (newline stripped), capped at 512 characters."""
+
+    original_length = len(text)
+    truncated = original_length > SAMPLE_TEXT_LIMIT
+    return DomainSample(
+        line_number=line_number,
+        text=text[:SAMPLE_TEXT_LIMIT],
+        truncated=truncated,
+        original_length=original_length,
+        status=status,
+    )
 
 
 def _extract_host(token: str) -> str | None:
@@ -165,12 +192,15 @@ def read_shard(
     shard_id: str,
     *,
     simulated_unavailable: bool = False,
+    sample_domain: str | None = None,
 ) -> ReadResult:
     """Read a shard once, hashing raw bytes and counting per domain.
 
     The file is read in a single pass. A stat-before/stat-after comparison
     detects a file that changed size or mtime mid-read so a torn snapshot is
-    never published.
+    never published. When ``sample_domain`` is set, the first line that counts
+    as a 5xx for that domain is retained with its physical line number and the
+    first 512 characters of its original text.
     """
 
     if simulated_unavailable:
@@ -189,14 +219,15 @@ def read_shard(
     line_count = 0
     malformed = 0
     samples: list[str] = []
+    five_xx_sample: DomainSample | None = None
     try:
         with path.open("rb") as fh:
             for line_number, raw in enumerate(fh, start=1):
                 digest.update(raw)
                 line_count += 1
                 try:
-                    text = raw.decode("utf-8")
-                    text = text.lstrip("﻿")
+                    original_text = raw.decode("utf-8")
+                    text = original_text.lstrip("﻿")
                     parsed = parse_line(text)
                 except _SkipLine:
                     continue
@@ -214,6 +245,15 @@ def read_shard(
                 count.total_requests += 1
                 if 500 <= status <= 599:
                     count.status_5xx += 1
+                    if (
+                        sample_domain is not None
+                        and domain == sample_domain
+                        and five_xx_sample is None
+                    ):
+                        # Keep the original characters (only the line ending is
+                        # stripped); the parser's BOM handling must not alter it.
+                        sample_text = original_text.rstrip("\r\n")
+                        five_xx_sample = _capture_sample(sample_text, line_number, status)
     except FileNotFoundError as exc:  # disappeared between stat and open
         raise ShardReadError("not_found", f"source shard disappeared: {path.name}") from exc
     except PermissionError as exc:
@@ -236,4 +276,5 @@ def read_shard(
         line_count=line_count,
         malformed_lines=malformed,
         malformed_samples=samples,
+        five_xx_sample=five_xx_sample,
     )

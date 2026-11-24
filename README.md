@@ -3,7 +3,11 @@
 FastAPI service that sums gateway access-log shards **by domain** and reports
 **total requests** and **5xx responses**. Each job owns a fixed set of source
 shards. Shards are first scanned into per-domain temporary count files, then
-merged per domain.
+merged per domain. A job can additionally pin one **sampling domain** at
+creation: every scan, rescan and repair then records, per shard, the first log
+line that counts as a 5xx for that domain (line number and the first 512
+characters of the original line), and a read-only API serves the last
+published count together with those samples.
 
 It is built for the operational cases in the brief:
 
@@ -31,14 +35,19 @@ Open **http://localhost:8000/docs** and use *Try it out*:
 1. `GET /sources` → `gw-01.log`, `gw-02.log`, `gw-03.log`.
 2. `POST /jobs`
    ```json
-   {"shard_ids": ["gw-01.log", "gw-02.log", "gw-03.log"], "job_id": "demo-1"}
+   {"shard_ids": ["gw-01.log", "gw-02.log", "gw-03.log"], "job_id": "demo-1",
+    "sample_domain": "api.example.com"}
    ```
 3. `POST /jobs/demo-1/run` with `{}` → per-domain totals.
 4. `GET /jobs/demo-1/results` → published partitions.
+5. `GET /jobs/demo-1/samples/api.example.com` → the published 5xx count for the
+   sampling domain plus, per shard, the line number and first 512 characters of
+   the first log line that counted as a 5xx for it (`truncated: true` marks a
+   capped line). Shards with no matching 5xx carry no sample.
 
 To demo repair with lost/truncated temp files:
 
-5. `POST /jobs/demo-1/run`
+6. `POST /jobs/demo-1/run`
    ```json
    {"fault_injection": [
      {"shard_id": "gw-02.log", "mode": "truncate_part", "domain": "api.example.com"}
@@ -50,7 +59,7 @@ To demo repair with lost/truncated temp files:
 
 To demo an unrecoverable source (partition withheld, then retried):
 
-6. `POST /jobs/demo-1/run`
+7. `POST /jobs/demo-1/run`
    ```json
    {"fault_injection": [
      {"shard_id": "gw-02.log", "mode": "delete_part", "domain": "api.example.com"},
@@ -58,12 +67,14 @@ To demo an unrecoverable source (partition withheld, then retried):
    ]}
    ```
    `status: partial`, `failed_repairs: ["gw-02.log"]`.
-7. `GET /jobs/demo-1/results` → `api.example.com`, `www.example.com`, … appear
+8. `GET /jobs/demo-1/results` → `api.example.com`, `www.example.com`, … appear
    under **`blocked`** with `blocked_shards: ["gw-02.log"]`; `ledger.example.io`
    and `media.example.dev` (not served by `gw-02.log`) stay published.
-8. `POST /jobs/demo-1/sources/restore` `{"all": true}`
-9. `POST /jobs/demo-1/run` `{}` → `completed`, all totals restored and equal to
-   the baseline.
+   `GET /jobs/demo-1/samples/api.example.com` answers `state: "blocked"` with the
+   reason and `blocked_shards` only — no count and no samples.
+9. `POST /jobs/demo-1/sources/restore` `{"all": true}`
+10. `POST /jobs/demo-1/run` `{}` → `completed`, all totals restored and equal to
+    the baseline; the sample endpoint republishes the per-shard samples.
 
 The same sequence is scripted: `BASE_URL=http://localhost:8000 bash scripts/demo.sh`.
 
@@ -85,13 +96,67 @@ pytest -q
 |---|---|---|
 | GET | `/health` | liveness + directory writability |
 | GET | `/sources` | source shard files available under `LOG_DATA_DIR` |
-| POST | `/jobs` | create a job with a fixed, ordered shard list |
+| POST | `/jobs` | create a job with a fixed, ordered shard list and an optional `sample_domain` |
 | GET | `/jobs` | list jobs with partition counters |
 | GET | `/jobs/{id}` | full state: shard manifests, scan status, last run report |
 | POST | `/jobs/{id}/run` | scan → partition → verify → repair → merge; returns run report |
 | GET | `/jobs/{id}/results` | published per-domain results; `blocked` and `pending` lists |
+| GET | `/jobs/{id}/samples/{domain}` | read-only published 5xx count and per-shard first-line samples for the sampling domain |
 | POST | `/jobs/{id}/sources/unavailable` | demo: simulate an unreadable source (needs `ALLOW_SIMULATION=true`) |
 | POST | `/jobs/{id}/sources/restore` | demo: clear simulated outages, then `POST /run` to retry |
+
+### Sampling domain
+
+`POST /jobs` accepts an optional `sample_domain` (a host name, normalized the
+same way as log hosts — lower-cased, trailing root dot removed). When set:
+
+* every **scan**, **rescan** and **repair** read of a shard retains the first
+  log line that counts as a 5xx for that domain. The sample holds the 1-based
+  **physical line number** (blank and comment lines count), the original line
+  text with only its line ending removed, capped at the **first 512
+  characters**, plus `truncated` and `original_length` so a capped line is
+  obvious. A shard with no matching 5xx simply has no sample;
+* the samples are **working data** while a run is in progress. They become
+  visible only when the run's merge **publishes** the domain, at which point a
+  snapshot of the published 5xx count, request total and per-shard samples is
+  frozen into `job.json` (atomic write). Publication replaces the snapshot
+  unconditionally — even when the counts are identical, a rescan that moved the
+  first 5xx line swaps the samples;
+* `GET /jobs/{id}/samples/{domain}` reads **only that published snapshot**. A
+  rescan that has not published yet (including a process killed mid-run and a
+  restarted process) therefore keeps returning the previous counts and samples.
+  Querying any domain other than the configured one returns `400`;
+* when the sampling domain's partition is currently **blocked**, the answer is
+  `state: "blocked"` and carries `blocked_shards` and the withholding `reason`
+  only — never a count or a sample. Before the first successful publication it
+  answers `state: "pending"`;
+* a job created without `sample_domain` stores none and rejects sample queries
+  with `400`.
+
+Response shape (`state: "published"`):
+
+```json
+{
+  "job_id": "demo-1",
+  "domain": "api.example.com",
+  "state": "published",
+  "job_status": "completed",
+  "status_5xx": 3,
+  "total_requests": 48,
+  "published_at": "2026-11-24T06:06:38.124+00:00",
+  "samples": [
+    {"shard_id": "gw-02.log", "shard_number": 2, "line_number": 38,
+     "text": "{\"domain\": \"api.example.com\", \"status\": 500, ...}",
+     "truncated": false, "original_length": 70, "status": 500}
+  ],
+  "blocked_shards": [],
+  "reason": null
+}
+```
+
+A self-test covering a real SIGKILL-interrupted rescan, restart persistence, a
+same-count/different-sample republish and the 512-character truncation lives in
+`scripts/selftest_samples.py`.
 
 `POST /jobs/{id}/run` body (all optional):
 
@@ -216,26 +281,59 @@ WORK_DIR/jobs/<job_id>/.lock                     flock target
 WORK_DIR/jobs/<job_id>/parts/<shard>/<hash>.json temporary count files
 ```
 
+`job.json` also holds the sampling-domain bookkeeping: the immutable
+`sample_domain`, each shard's working `working_sample` (refreshed on every
+scan/rescan/repair) and the `published_sample` snapshot that the query API
+serves. Because the snapshot is inside the same atomically replaced `job.json`,
+a crash can never expose a half-published mix of counts and samples.
+
 `LOG_DATA_DIR` is mounted read-only; shard IDs are validated as plain file names
 and resolved paths must stay inside it (symlink escapes are rejected).
 
 ## 6. Verification performed
 
-* `pytest -q` → **75 passed** (unit + API + crash/retry tests).
+* `pytest -q` → **88 passed** plus one pre-existing, environment-dependent
+  failure: `test_sigkill_mid_run_then_retry` assumes a 400k-line shard stays in
+  the `processing` state longer than the test's 20 ms polling granularity; on
+  this fast sandbox disk the scan finishes first. It failed identically before
+  these changes. The equivalent interruption path is covered reliably by the
+  1.2m-line self-test below and by the state-rewind tests.
+* Sampling feature tests: `tests/test_samples.py` (14 tests) — domain
+  normalization, physical line numbers, the 512-character truncation marker,
+  pending/blocked/published query states, blocked reason-only answers,
+  restart persistence, unpublished-rescan isolation, repair refresh and the
+  same-count/different-sample snapshot swap.
+* `scripts/selftest_samples.py` (run with `python3 -I`) end to end:
+  * baseline publishes the first 5xx line (line 5) and the exact 5xx count on a
+    1,200,000-line shard;
+  * the shard is rotated so the **5xx count stays identical** while the first 5xx
+    moves to line 15; a child process performing the forced rescan is killed with
+    **SIGKILL** mid-run;
+  * the query API keeps returning the previous published count and samples while
+    the job is stuck in `processing`, including after a fresh `Engine` instance
+    (process-restart equivalent) is built on the same work directory;
+  * the retried rescan reads the shard once, republishes with the unchanged 5xx
+    count but the new sample line, and bumps `published_at`;
+  * a 700-character line is retained as exactly 512 characters with
+    `truncated: true` and the recorded original length.
 * Live `uvicorn` run on the sample shards (`scripts/demo.sh`):
   * baseline: `api.example.com 48/3`, `cdn.shop.example.org 47/2`,
     `ledger.example.io 29/1`, `media.example.dev 9/1`, `shop.example.org 47/3`,
     `static.example.net 47/3`, `www.example.com 48/2` (total/5xx);
+  * the sample query returns the api.example.com 5xx count with first-line
+    samples only for the shards that actually contain one (`gw-02.log` line 38,
+    `gw-03.log` line 38; line numbers verified against the source files);
   * truncated part → `reread_shards: ["gw-02.log"]`, numbers `[2]`, totals
     unchanged after repair;
   * deleted part + unavailable source → `status: partial`, five domains blocked
-    with `gw-02.log`, two unaffected domains still published;
+    with `gw-02.log`, two unaffected domains still published, and the sample
+    query answers with the blocking reason only;
   * repeated retry while unavailable → still withheld, no extra reads;
-  * restore + retry → `completed`, identical to baseline;
+  * restore + retry → `completed`, identical to baseline, samples republished;
+  * process restart → the previous published count and samples are still served;
   * extra runs → no reads, no change (idempotent).
-* Crash tests: SIGKILL of a real child process mid-run (400k-line shard) followed
-  by a successful retry; state rewound to "never scanned gw-c" followed by a
-  retry that reads only `gw-c.log` and lands on the exact baseline totals.
+* Crash tests: state rewound to "never scanned gw-c" followed by a retry that
+  reads only `gw-c.log` and lands on the exact baseline totals.
 
 ## 7. Remaining items / limits
 
@@ -253,6 +351,10 @@ and resolved paths must stay inside it (symlink escapes are rejected).
 * **Whole-file reads.** Shards are read in a single pass and held per-domain in
   memory (one small dict per shard), which is fine for the sample sizes; a shard
   with an extreme number of distinct domains would need external sorting.
+* **One sampling domain per job, fixed at creation.** `sample_domain` is
+  immutable for the job's lifetime; tracking several domains needs several jobs.
+  Only the first matching 5xx line per shard is retained, by design (the brief
+  asks where to look first, not for every occurrence).
 * **No auth/TLS.** The service is intended for a trusted local network; put it
   behind a reverse proxy if exposed.
 * **Docker not executable in this sandbox.** The image and Compose file were

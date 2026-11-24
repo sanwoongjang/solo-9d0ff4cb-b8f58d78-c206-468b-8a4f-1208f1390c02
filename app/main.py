@@ -22,6 +22,7 @@ from .models import (
     RestoreSourcesResponse,
     ResultsResponse,
     RunRequest,
+    SampleQueryResponse,
     SourceShardInfo,
 )
 from .storage import InvalidName, JobNotFound, StorageError
@@ -55,6 +56,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "A job owns a fixed set of source shards. Each shard is scanned with a single "
             "streaming pass and written as per-domain temporary count files, which are then "
             "merged.\n\n"
+            "**Sampling domain**: a job may be created with a `sample_domain`. Every scan, "
+            "rescan and repair then retains, per shard, the first log line that counts as a "
+            "5xx for that domain (physical line number and the first 512 characters of the "
+            "original line, marked when truncated). `GET /jobs/{job_id}/samples/{domain}` "
+            "returns the published 5xx count together with the per-shard samples. It reads "
+            "only the last published snapshot, so an unpublished rescan (and a process "
+            "restart) leaves the previous counts and samples in place; a blocked partition "
+            "answers with its blocking reason only.\n\n"
             "**Repair flow**: run the job once, then call `POST /jobs/{job_id}/run` again "
             "with `fault_injection` entries that delete/truncate a temporary part file or "
             "mark a source unavailable. A part damaged in the request is detected and its "
@@ -161,6 +170,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     def get_results(job_id: str, engine: Engine = Depends(get_engine)) -> ResultsResponse:
         return engine.get_results(job_id)
+
+    @app.get(
+        "/jobs/{job_id}/samples/{domain:path}",
+        response_model=SampleQueryResponse,
+        tags=["results"],
+        summary=(
+            "Read-only: published 5xx count and per-shard first-line samples for the "
+            "job's sampling domain"
+        ),
+        responses={
+            400: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
+    )
+    def get_domain_sample(
+        job_id: str, domain: str, engine: Engine = Depends(get_engine)
+    ) -> SampleQueryResponse:
+        return engine.get_domain_sample(job_id, domain)
 
     @app.post(
         "/jobs/{job_id}/sources/unavailable",

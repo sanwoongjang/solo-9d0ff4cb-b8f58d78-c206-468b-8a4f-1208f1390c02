@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -41,6 +41,10 @@ class FaultMode(StrEnum):
     DELETE_PART = "delete_part"
     TRUNCATE_PART = "truncate_part"
     SOURCE_UNAVAILABLE = "source_unavailable"
+
+
+#: At most this many characters of the original log line are kept in a sample.
+SAMPLE_TEXT_LIMIT = 512
 
 
 PART_FAULT_MODES = {FaultMode.DELETE_PART, FaultMode.TRUNCATE_PART}
@@ -85,11 +89,28 @@ class JobCreateRequest(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
         description="Optional caller-supplied id. Must be unique.",
     )
+    sample_domain: str | None = Field(
+        default=None,
+        description=(
+            "Optional sampling domain. Every scan/rescan/repair keeps, per shard, the "
+            "first log line that counts as a 5xx for this domain (line number and up "
+            "to the first 512 characters of the original line). Samples are exposed "
+            "only through the read-only sample query after a run publishes them."
+        ),
+        examples=["api.example.com"],
+    )
 
     @model_validator(mode="after")
     def _unique_shards(self) -> "JobCreateRequest":
         if len(set(self.shard_ids)) != len(self.shard_ids):
             raise ValueError("shard_ids must be unique; every source may be counted only once")
+        if self.sample_domain is not None:
+            from .normalize import normalize_domain
+
+            normalized = normalize_domain(self.sample_domain)
+            if normalized is None:
+                raise ValueError("sample_domain is not a valid host name")
+            self.sample_domain = normalized
         return self
 
 
@@ -155,6 +176,51 @@ class Contribution(BaseModel):
     status_5xx: int = 0
 
 
+class FiveXXSample(BaseModel):
+    """First log line in a shard that counted as a 5xx for the sampling domain."""
+
+    line_number: int = Field(description="1-based physical line number inside the source shard")
+    text: str = Field(
+        description=(
+            "Original line text without its trailing newline, capped at the first "
+            f"{SAMPLE_TEXT_LIMIT} characters"
+        )
+    )
+    truncated: bool = Field(
+        default=False,
+        description="True when the original line was longer than the retained prefix",
+    )
+    original_length: int = Field(
+        description="Character length of the original line before truncation"
+    )
+    status: int = Field(description="HTTP status code of the sampled line (500-599)")
+
+
+class ShardSampleView(BaseModel):
+    """One shard's sample as returned by the read-only sample query."""
+
+    shard_id: str
+    shard_number: int = Field(description="1-based position in the job's fixed shard list")
+    line_number: int
+    text: str
+    truncated: bool = False
+    original_length: int
+    status: int
+
+
+class SampleSnapshot(BaseModel):
+    """Published, read-only view of the sampling domain (survives restarts)."""
+
+    domain: str
+    status_5xx: int = Field(description="Published aggregated 5xx count for the domain")
+    total_requests: int = Field(description="Published aggregated request total for the domain")
+    published_at: str
+    samples: dict[str, FiveXXSample] = Field(
+        default_factory=dict,
+        description="shard_id -> first contributing 5xx line at the time of publication",
+    )
+
+
 class ShardState(BaseModel):
     shard_id: str
     index: int = Field(description="1-based position in the job's fixed shard list")
@@ -174,6 +240,14 @@ class ShardState(BaseModel):
     )
     last_error_type: str | None = None
     last_error: str | None = None
+    working_sample: FiveXXSample | None = Field(
+        default=None,
+        description=(
+            "First 5xx line for the job's sampling domain found by the latest "
+            "scan/rescan/repair of this shard. Working data only: never exposed by "
+            "the query API until a run publishes its snapshot."
+        ),
+    )
 
 
 class PartRecord(BaseModel):
@@ -208,6 +282,10 @@ class JobState(BaseModel):
     updated_at: str = Field(default_factory=utcnow)
     shard_ids: list[str]
     shards: dict[str, ShardState]
+    sample_domain: str | None = Field(
+        default=None,
+        description="Normalized sampling domain chosen when the job was created (immutable)",
+    )
     parts: dict[str, dict[str, PartRecord]] = Field(
         default_factory=dict, description="shard_id -> domain -> temporary part manifest"
     )
@@ -215,6 +293,14 @@ class JobState(BaseModel):
     simulated_unavailable_sources: list[str] = Field(default_factory=list)
     reread_shards: list[str] = Field(
         default_factory=list, description="Cumulative re-read shards across runs"
+    )
+    published_sample: SampleSnapshot | None = Field(
+        default=None,
+        description=(
+            "Last successfully published sampling-domain snapshot. It is replaced only "
+            "when a run publishes the domain, so blocked/rescanned-but-unpublished runs "
+            "leave the previous counts and samples queryable."
+        ),
     )
     last_run: RunReport | None = None
     last_error: str | None = None
@@ -274,6 +360,27 @@ class ResultsResponse(BaseModel):
     unscanned_shards: list[str] = Field(default_factory=list)
     reread_shards: list[str] = Field(default_factory=list)
     reread_shard_numbers: list[int] = Field(default_factory=list)
+
+
+class SampleQueryResponse(BaseModel):
+    """Read-only answer for the job's sampling domain.
+
+    ``published`` answers carry the counts and per-shard samples exactly as they
+    were at the last publication. A blocked partition answers with the blocking
+    reason only (no count, no samples); a never-published domain answers as
+    pending.
+    """
+
+    job_id: str
+    domain: str
+    state: Literal["published", "blocked", "pending"]
+    job_status: JobStatus
+    status_5xx: int | None = None
+    total_requests: int | None = None
+    published_at: str | None = None
+    samples: list[ShardSampleView] = Field(default_factory=list)
+    blocked_shards: list[str] = Field(default_factory=list)
+    reason: str | None = None
 
 
 class RestoreSourcesRequest(BaseModel):

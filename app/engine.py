@@ -31,6 +31,7 @@ from .models import (
     FaultInjection,
     FaultMode,
     FaultRecord,
+    FiveXXSample,
     JobCreateRequest,
     JobRunResponse,
     JobState,
@@ -43,7 +44,10 @@ from .models import (
     ResultsResponse,
     RunReport,
     RunRequest,
+    SampleQueryResponse,
+    SampleSnapshot,
     ScanStatus,
+    ShardSampleView,
     ShardState,
     SourceRead,
     SourceShardInfo,
@@ -103,6 +107,7 @@ class Engine:
                 sid: ShardState(shard_id=sid, index=i)
                 for i, sid in enumerate(shard_ids, start=1)
             },
+            sample_domain=request.sample_domain,
         )
         try:
             self.store.create_job(job)
@@ -342,7 +347,10 @@ class Engine:
         source_read = SourceRead(shard_id=shard_id, kind=kind, success=False)
         try:
             result = read_shard(
-                self.store.source_path(shard_id), shard_id, simulated_unavailable=unavailable
+                self.store.source_path(shard_id),
+                shard_id,
+                simulated_unavailable=unavailable,
+                sample_domain=job.sample_domain,
             )
         except ShardReadError as exc:
             state.scan_status = ScanStatus.FAILED
@@ -359,7 +367,7 @@ class Engine:
             self.store.save_job(job)
             return False
 
-        self._write_shard_parts(job, shard_id, result)
+        self._apply_read_result(job, shard_id, result)
         state.scan_status = ScanStatus.DONE
         state.successful_reads += 1
         state.source_sha256 = result.sha256
@@ -386,6 +394,26 @@ class Engine:
             )
         self.store.save_job(job)
         return True
+
+    def _apply_read_result(self, job: JobState, shard_id: str, result: ReadResult) -> None:
+        """Persist a fresh shard read: temporary parts plus the working sample."""
+
+        self._write_shard_parts(job, shard_id, result)
+        if job.sample_domain is None:
+            job.shards[shard_id].working_sample = None
+        elif result.five_xx_sample is None:
+            # The fresh read genuinely contains no matching 5xx line; the old
+            # working sample (if any) described a previous snapshot and must go.
+            job.shards[shard_id].working_sample = None
+        else:
+            captured = result.five_xx_sample
+            job.shards[shard_id].working_sample = FiveXXSample(
+                line_number=captured.line_number,
+                text=captured.text,
+                truncated=captured.truncated,
+                original_length=captured.original_length,
+                status=captured.status,
+            )
 
     def _write_shard_parts(self, job: JobState, shard_id: str, result: ReadResult) -> None:
         records: dict[str, PartRecord] = {}
@@ -515,6 +543,7 @@ class Engine:
                 self.store.source_path(shard_id),
                 shard_id,
                 simulated_unavailable=shard_id in job.simulated_unavailable_sources,
+                sample_domain=job.sample_domain,
             )
         except ShardReadError as exc:
             state.scan_status = ScanStatus.FAILED
@@ -526,7 +555,7 @@ class Engine:
             run.errors.append(f"repair of {shard_id} failed: {exc}")
             run.failed_repairs.append(shard_id)
             return
-        self._write_shard_parts(job, shard_id, result)
+        self._apply_read_result(job, shard_id, result)
         state.scan_status = ScanStatus.DONE
         state.successful_reads += 1
         state.source_sha256 = result.sha256
@@ -621,6 +650,37 @@ class Engine:
                 partition.error = "withheld: no verified contribution remains for this domain"
                 partition.updated_at = utcnow()
 
+        self._publish_sample_snapshot(job)
+
+    def _publish_sample_snapshot(self, job: JobState) -> None:
+        """Freeze the sampling domain's counts and per-shard samples on publication.
+
+        Only a run that keeps (or re-establishes) the sampling domain in the
+        published state replaces the snapshot. A blocked or never-published
+        domain leaves the previous snapshot untouched, so rescans that have not
+        been published yet cannot leak working samples. The replacement is
+        unconditional on every publication, even when the counts are identical.
+        """
+
+        domain = job.sample_domain
+        if domain is None:
+            return
+        partition = job.partitions.get(domain)
+        if partition is None or partition.status != PartitionStatus.PUBLISHED:
+            return
+        samples: dict[str, FiveXXSample] = {}
+        for sid in job.shard_ids:
+            sample = job.shards[sid].working_sample
+            if sample is not None:
+                samples[sid] = sample
+        job.published_sample = SampleSnapshot(
+            domain=domain,
+            status_5xx=partition.status_5xx,
+            total_requests=partition.total_requests,
+            published_at=utcnow(),
+            samples=samples,
+        )
+
     def _evaluate_parts(
         self, job: JobState
     ) -> tuple[dict[str, dict[str, PartRecord]], dict[str, str], dict[str, set[str]], list[str]]:
@@ -712,6 +772,75 @@ class Engine:
             unscanned_shards=unscanned,
             reread_shards=list(job.reread_shards),
             reread_shard_numbers=job.reread_shard_numbers(),
+        )
+
+    def get_domain_sample(self, job_id: str, domain: str) -> SampleQueryResponse:
+        """Read-only access to the published sampling-domain snapshot.
+
+        Working samples from an unpublished rescan are never returned: answers
+        come exclusively from ``published_sample``. When the partition is
+        currently blocked, the answer carries the blocking reason only.
+        """
+
+        normalized = normalize_domain(domain)
+        if normalized is None:
+            raise BadRequest(f"domain is not a valid host name: {domain!r}")
+        job = self.store.load_job(job_id)
+        if job.sample_domain is None or normalized != job.sample_domain:
+            configured = job.sample_domain or "none"
+            raise BadRequest(
+                f"domain {normalized} is not the sampling domain of this job "
+                f"(configured: {configured})"
+            )
+
+        partition = job.partitions.get(normalized)
+        if partition is not None and partition.status == PartitionStatus.BLOCKED:
+            return SampleQueryResponse(
+                job_id=job.job_id,
+                domain=normalized,
+                state="blocked",
+                job_status=job.status,
+                blocked_shards=list(partition.blocked_shards),
+                reason=partition.error,
+            )
+
+        snapshot = job.published_sample
+        if snapshot is None:
+            return SampleQueryResponse(
+                job_id=job.job_id,
+                domain=normalized,
+                state="pending",
+                job_status=job.status,
+                reason="the sampling domain has not been published yet",
+            )
+
+        views: list[ShardSampleView] = []
+        for sid in job.shard_ids:
+            sample = snapshot.samples.get(sid)
+            if sample is None:
+                # A shard may legitimately contribute zero 5xx for the domain;
+                # only shards that had a contributing line carry a sample.
+                continue
+            views.append(
+                ShardSampleView(
+                    shard_id=sid,
+                    shard_number=job.shards[sid].index,
+                    line_number=sample.line_number,
+                    text=sample.text,
+                    truncated=sample.truncated,
+                    original_length=sample.original_length,
+                    status=sample.status,
+                )
+            )
+        return SampleQueryResponse(
+            job_id=job.job_id,
+            domain=normalized,
+            state="published",
+            job_status=job.status,
+            status_5xx=snapshot.status_5xx,
+            total_requests=snapshot.total_requests,
+            published_at=snapshot.published_at,
+            samples=views,
         )
 
     # ----------------------------------------------------------------- locks
